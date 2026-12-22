@@ -2,6 +2,7 @@ mod annotations;
 mod audio;
 mod capture;
 mod provider;
+mod transcribe;
 
 use annotations::{parse_agent_response, render_svg};
 use anyhow::{anyhow, Context, Result};
@@ -39,8 +40,12 @@ enum Command {
     },
     /// Capture the screen and ask a provider for annotations (read-only).
     Ask {
+        /// Question text. Required unless --audio is provided.
+        #[arg(long, required_unless_present = "audio")]
+        question: Option<String>,
+        /// Transcribe a WAV file and use the transcript as the question (appended to --question when both are set).
         #[arg(long)]
-        question: String,
+        audio: Option<PathBuf>,
         /// Use an existing screenshot instead of capturing the screen.
         #[arg(long)]
         image: Option<PathBuf>,
@@ -103,11 +108,22 @@ async fn main() -> Result<()> {
         }
         Command::Ask {
             question,
+            audio,
             image,
             provider,
             output,
             monitor,
         } => {
+            let mut question = question.unwrap_or_default();
+            if let Some(audio_path) = audio {
+                let transcript = transcribe::transcribe_audio(&audio_path).await?;
+                question = compose_question(&question, &transcript);
+            }
+            if question.trim().is_empty() {
+                return Err(anyhow!(
+                    "either --question or --audio must provide a non-empty question"
+                ));
+            }
             let (png, width, height) = match image {
                 Some(path) => {
                     let bytes = std::fs::read(&path)
@@ -156,6 +172,16 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn compose_question(question: &str, transcript: &str) -> String {
+    let question = question.trim();
+    let transcript = transcript.trim();
+    match (question.is_empty(), transcript.is_empty()) {
+        (true, _) => transcript.to_string(),
+        (false, true) => question.to_string(),
+        (false, false) => format!("{question} {transcript}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,13 +199,63 @@ mod tests {
         .unwrap();
         match cli.command {
             Command::Ask {
-                question, provider, ..
+                question,
+                audio,
+                provider,
+                ..
             } => {
-                assert_eq!(question, "where is the button?");
+                assert_eq!(question.as_deref(), Some("where is the button?"));
+                assert!(audio.is_none());
                 assert_eq!(provider, "mock");
             }
             _ => panic!("wrong command"),
         }
+    }
+
+    #[test]
+    fn parses_ask_audio_command() {
+        let cli = Cli::try_parse_from([
+            "voicelens",
+            "ask",
+            "--audio",
+            "question.wav",
+            "--image",
+            "screen.png",
+            "--provider",
+            "mock",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Ask {
+                question,
+                audio,
+                image,
+                provider,
+                ..
+            } => {
+                assert!(question.is_none());
+                assert_eq!(audio, Some(PathBuf::from("question.wav")));
+                assert_eq!(image, Some(PathBuf::from("screen.png")));
+                assert_eq!(provider, "mock");
+            }
+            _ => panic!("wrong command"),
+        }
+    }
+
+    #[test]
+    fn ask_requires_question_or_audio() {
+        let result = Cli::try_parse_from(["voicelens", "ask"]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn composes_question_and_transcript() {
+        assert_eq!(
+            compose_question("look here", "where is save"),
+            "look here where is save"
+        );
+        assert_eq!(compose_question("", "where is save"), "where is save");
+        assert_eq!(compose_question("look here", "  "), "look here");
     }
 
     #[test]
