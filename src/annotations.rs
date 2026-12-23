@@ -144,8 +144,16 @@ pub fn render_svg(response: &AgentResponse, width: u32, height: u32) -> String {
         }
         if let Some(text) = &annotation.text {
             if !text.is_empty() {
-                let tx = x.clamp(4.0, w - 4.0);
-                let ty = y.clamp(16.0, h - 4.0);
+                let tx = if w >= 8.0 {
+                    x.clamp(4.0, w - 4.0)
+                } else {
+                    x.clamp(0.0, w)
+                };
+                let ty = if h >= 20.0 {
+                    y.clamp(16.0, h - 4.0)
+                } else {
+                    y.clamp(0.0, h)
+                };
                 out.push_str(&format!(
                     "<text x=\"{tx:.1}\" y=\"{ty:.1}\" fill=\"#ffffff\" stroke=\"#111827\" stroke-width=\"4\" paint-order=\"stroke\" font-family=\"sans-serif\" font-size=\"16\">{}</text>\n",
                     xml_escape(text)
@@ -197,6 +205,24 @@ mod tests {
         assert!((annotation.x - 0.95).abs() < 1e-9);
         assert!(annotation.w.unwrap() <= 0.05 + 1e-9);
         assert!(annotation.h.is_some());
+    }
+
+    #[test]
+    fn renders_svg_on_tiny_canvas_without_panic() {
+        let response = AgentResponse {
+            answer: "tiny".into(),
+            annotations: vec![Annotation {
+                kind: AnnotationKind::Rect,
+                x: 0.5,
+                y: 0.5,
+                w: Some(0.5),
+                h: Some(0.5),
+                text: Some("x".into()),
+            }],
+        };
+        let svg = render_svg(&response, 4, 10);
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains(">x</text>"));
     }
 
     #[test]
