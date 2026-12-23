@@ -49,7 +49,7 @@ Each archive contains a `voicelens-v1.0.0-<target>/` directory with the binary (
 Linux:
 
 ```bash
-sha256sum -c voicelens-v1.0.0-SHA256SUMS.txt
+sha256sum --ignore-missing -c voicelens-v1.0.0-SHA256SUMS.txt
 tar -xzf voicelens-v1.0.0-x86_64-unknown-linux-gnu.tar.gz
 sudo install -m 0755 voicelens-v1.0.0-x86_64-unknown-linux-gnu/voicelens /usr/local/bin/voicelens
 ```
@@ -182,7 +182,7 @@ Before uploading, the file must exist, be non-empty, and start with a `RIFF`/`WA
 - **`mock`** (default) - no network request. Returns `{"answer": "Mock answer for: <question>", "annotations": [{"kind": "rect", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.08, "text": "mock annotation"}]}`. Image data is ignored, though `ask` still captures the selected monitor when `--image` is omitted.
 - **`openai`** - requires a non-empty `OPENAI_API_KEY`. Sends a JSON `POST {OPENAI_BASE_URL}/chat/completions` request with bearer authentication and a 60-second timeout. The payload uses `VOICELENS_MODEL` (default `gpt-4o-mini`), a system message instructing the model to return only the annotation JSON, and a user message containing the question text plus the image as a `data:image/png;base64,...` URL. The response content is read from `choices[0].message.content`, either as a string or as an array of text parts, and must pass annotation JSON validation.
 
-Both providers go through the same response validation: HTTP errors include the status and up to 500 characters of the body, and missing content or malformed annotation JSON is reported as an error.
+The `openai` provider reports HTTP errors with the status code and up to 500 characters of the response body; missing message content or malformed annotation JSON is also reported as an error. Responses from either provider are clamped before SVG rendering.
 
 ## Annotation format
 
