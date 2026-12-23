@@ -13,7 +13,7 @@ use std::path::PathBuf;
 #[command(
     name = "voicelens",
     version,
-    about = "Read-only voice and screen assistant MVP"
+    about = "Read-only voice and screen assistant"
 )]
 struct Cli {
     #[command(subcommand)]
