@@ -34,51 +34,50 @@ pub fn record_wav(seconds: u64, output: &Path) -> Result<(u32, u16, usize)> {
     let sample_rate = config.sample_rate.0;
     let channels = config.channels;
 
-    let samples: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
-    let err_fn = |err| eprintln!("audio stream error: {err}");
-
+    let recording = Arc::new(Mutex::new(Recording::default()));
+    let errors = Arc::clone(&recording);
+    let err_fn = move |err| {
+        if let Ok(mut state) = errors.lock() {
+            state.error.get_or_insert(err);
+        }
+    };
+    let sink = Arc::clone(&recording);
     let stream = match sample_format {
-        SampleFormat::F32 => {
-            let sink = samples.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    let converted: Vec<i16> = data
-                        .iter()
-                        .map(|&sample| (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-                        .collect();
-                    sink.lock().unwrap().extend(converted);
-                },
-                err_fn,
-                None,
-            )?
-        }
-        SampleFormat::I16 => {
-            let sink = samples.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    sink.lock().unwrap().extend_from_slice(data);
-                },
-                err_fn,
-                None,
-            )?
-        }
-        SampleFormat::U16 => {
-            let sink = samples.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[u16], _| {
-                    let converted: Vec<i16> = data
-                        .iter()
-                        .map(|&sample| (sample as i32 - 32_768) as i16)
-                        .collect();
-                    sink.lock().unwrap().extend(converted);
-                },
-                err_fn,
-                None,
-            )?
-        }
+        SampleFormat::F32 => device.build_input_stream(
+            &config,
+            move |data: &[f32], _| {
+                if let Ok(mut state) = sink.lock() {
+                    state.samples.extend(
+                        data.iter()
+                            .map(|&sample| (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16),
+                    );
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        SampleFormat::I16 => device.build_input_stream(
+            &config,
+            move |data: &[i16], _| {
+                if let Ok(mut state) = sink.lock() {
+                    state.samples.extend_from_slice(data);
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        SampleFormat::U16 => device.build_input_stream(
+            &config,
+            move |data: &[u16], _| {
+                if let Ok(mut state) = sink.lock() {
+                    state
+                        .samples
+                        .extend(data.iter().map(|&sample| (sample as i32 - 32_768) as i16));
+                }
+            },
+            err_fn,
+            None,
+        )?,
         other => {
             return Err(anyhow!(
                 "unsupported input sample format {other:?}; supported: f32, i16, u16"
@@ -90,16 +89,41 @@ pub fn record_wav(seconds: u64, output: &Path) -> Result<(u32, u16, usize)> {
     std::thread::sleep(Duration::from_secs(seconds));
     drop(stream);
 
-    let samples = samples.lock().unwrap().clone();
-    let bytes = wav_bytes(sample_rate, channels, &samples);
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+    let state = recording
+        .lock()
+        .map_err(|_| anyhow!("audio capture failed"))?;
+    state.save(sample_rate, channels, output)
+}
+
+#[derive(Default)]
+struct Recording {
+    samples: Vec<i16>,
+    error: Option<cpal::StreamError>,
+}
+
+impl Recording {
+    fn save(&self, sample_rate: u32, channels: u16, output: &Path) -> Result<(u32, u16, usize)> {
+        if let Some(err) = &self.error {
+            return Err(anyhow!("audio stream error: {err}"));
         }
+        if channels == 0
+            || self.samples.is_empty()
+            || !self.samples.len().is_multiple_of(usize::from(channels))
+        {
+            return Err(anyhow!(
+                "recording contains no audio or an incomplete frame"
+            ));
+        }
+        let bytes = wav_bytes(sample_rate, channels, &self.samples);
+        if let Some(parent) = output.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(output, &bytes)
+            .with_context(|| format!("failed to write {}", output.display()))?;
+        Ok((sample_rate, channels, self.samples.len()))
     }
-    std::fs::write(output, &bytes)
-        .with_context(|| format!("failed to write {}", output.display()))?;
-    Ok((sample_rate, channels, samples.len()))
 }
 
 pub fn wav_bytes(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
@@ -130,6 +154,33 @@ pub fn wav_bytes(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_or_incomplete_recordings_leave_existing_output_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.wav");
+        std::fs::write(&path, b"previous").unwrap();
+        for recording in [
+            Recording::default(),
+            Recording {
+                samples: vec![1],
+                error: None,
+            },
+            Recording {
+                samples: vec![1, 2],
+                error: Some(cpal::StreamError::DeviceNotAvailable),
+            },
+        ] {
+            assert!(recording.save(16_000, 2, &path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        }
+        let complete = Recording {
+            samples: vec![1, 2],
+            error: None,
+        };
+        assert_eq!(complete.save(16_000, 2, &path).unwrap(), (16_000, 2, 2));
+        assert_eq!(&std::fs::read(path).unwrap()[44..], &[1, 0, 2, 0]);
+    }
 
     #[test]
     fn builds_valid_wav_header() {
