@@ -1,6 +1,7 @@
 mod annotations;
 mod audio;
 mod capture;
+mod files;
 mod provider;
 mod transcribe;
 
@@ -62,10 +63,15 @@ enum Command {
     Svg {
         #[arg(long)]
         annotations: PathBuf,
-        #[arg(long, default_value_t = 1920)]
-        width: u32,
-        #[arg(long, default_value_t = 1080)]
-        height: u32,
+        /// Embed an existing PNG at its original size. The SVG will contain the screenshot.
+        #[arg(long, value_name = "PNG")]
+        image: Option<PathBuf>,
+        /// Overlay width (default: 1920). Must match the PNG if supplied.
+        #[arg(long)]
+        width: Option<u32>,
+        /// Overlay height (default: 1080). Must match the PNG if supplied.
+        #[arg(long)]
+        height: Option<u32>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -114,9 +120,10 @@ async fn main() -> Result<()> {
             output,
             monitor,
         } => {
+            let screenshot = image.as_deref().map(files::read_png).transpose()?;
             let mut question = question.unwrap_or_default();
-            if let Some(audio_path) = audio {
-                let transcript = transcribe::transcribe_audio(&audio_path).await?;
+            if let Some(audio_path) = &audio {
+                let transcript = transcribe::transcribe_audio(audio_path).await?;
                 question = compose_question(&question, &transcript);
             }
             if question.trim().is_empty() {
@@ -124,48 +131,49 @@ async fn main() -> Result<()> {
                     "either --question or --audio must provide a non-empty question"
                 ));
             }
-            let (png, width, height) = match image {
-                Some(path) => {
-                    let bytes = std::fs::read(&path)
-                        .with_context(|| format!("failed to read {}", path.display()))?;
-                    (bytes, 0, 0)
-                }
-                None => {
-                    let (width, height, bytes) = capture::capture_png(monitor)?;
-                    (bytes, width, height)
-                }
+            let (width, height, png) = match screenshot {
+                Some(screenshot) => screenshot,
+                None => capture::capture_png(monitor)?,
             };
             let response = provider::ask(&provider, &question, &png, width, height).await?;
             let json = serde_json::to_string_pretty(&response)?;
             if let Some(output) = output {
-                if let Some(parent) = output.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                }
-                std::fs::write(&output, &json)
-                    .with_context(|| format!("failed to write {}", output.display()))?;
-                println!("wrote {}", output.display());
+                files::write_output(
+                    &output,
+                    json.as_bytes(),
+                    &[image.as_deref(), audio.as_deref()],
+                )
+                .with_context(|| format!("failed to write {}", output.display()))?;
+                eprintln!("wrote {}", output.display());
             }
             println!("{json}");
         }
         Command::Svg {
             annotations,
+            image,
             width,
             height,
             output,
         } => {
-            let raw = std::fs::read_to_string(&annotations)
-                .with_context(|| format!("failed to read {}", annotations.display()))?;
-            let response = parse_agent_response(&raw)?;
-            let svg = render_svg(&response, width, height);
-            if let Some(parent) = output.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
+            let response = parse_agent_response(&files::read_annotations(&annotations)?)?;
+            let (width, height, png) = if let Some(path) = &image {
+                let (w, h, bytes) = files::read_png(path)?;
+                if width.is_some_and(|value| value != w) || height.is_some_and(|value| value != h) {
+                    return Err(anyhow!(
+                        "--width and --height must match the PNG dimensions ({w}x{h})"
+                    ));
                 }
-            }
-            std::fs::write(&output, svg)
-                .with_context(|| format!("failed to write {}", output.display()))?;
+                (w, h, Some(bytes))
+            } else {
+                (width.unwrap_or(1920), height.unwrap_or(1080), None)
+            };
+            let svg = render_svg(&response, width, height, png.as_deref());
+            files::write_output(
+                &output,
+                svg.as_bytes(),
+                &[Some(&annotations), image.as_deref()],
+            )
+            .with_context(|| format!("failed to write {}", output.display()))?;
             println!("wrote {}", output.display());
         }
     }

@@ -1,4 +1,6 @@
 use anyhow::{anyhow, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,8 +49,8 @@ impl Annotation {
             kind: self.kind.clone(),
             x,
             y,
-            w: (w > 0.0).then_some(w),
-            h: (h > 0.0).then_some(h),
+            w: (self.w.is_some() || default_size > 0.0).then_some(w),
+            h: (self.h.is_some() || default_size > 0.0).then_some(h),
             text: self.text.clone(),
         }
     }
@@ -58,7 +60,6 @@ impl Annotation {
 pub struct AgentResponse {
     #[serde(default)]
     pub answer: String,
-    #[serde(default)]
     pub annotations: Vec<Annotation>,
 }
 
@@ -96,12 +97,11 @@ pub fn parse_agent_response(raw: &str) -> Result<AgentResponse> {
         }
     }
     Err(anyhow!(
-        "could not parse annotations JSON from provider response: {}",
-        raw.chars().take(200).collect::<String>()
+        "could not parse annotations JSON; expected an annotations array with valid shapes"
     ))
 }
 
-pub fn render_svg(response: &AgentResponse, width: u32, height: u32) -> String {
+pub fn render_svg(response: &AgentResponse, width: u32, height: u32, png: Option<&[u8]>) -> String {
     let w = width.max(1) as f64;
     let h = height.max(1) as f64;
     let mut out = String::new();
@@ -116,6 +116,13 @@ pub fn render_svg(response: &AgentResponse, width: u32, height: u32) -> String {
             "<title>{}</title>\n",
             xml_escape(&response.answer)
         ));
+    }
+    if let Some(png) = png {
+        out.push_str(&format!(
+            r#"<image width="{width}" height="{height}" href="data:image/png;base64,"#
+        ));
+        STANDARD.encode_string(png, &mut out);
+        out.push_str("\"/>\n");
     }
     for annotation in &response.annotations {
         let annotation = annotation.clamped();
@@ -166,12 +173,20 @@ pub fn render_svg(response: &AgentResponse, width: u32, height: u32) -> String {
 }
 
 fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            '\t' | '\n' | '\r' => escaped.push(ch),
+            '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {}
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -188,6 +203,28 @@ mod tests {
         let fenced = format!("Here you go:\n```json\n{raw}\n```\n");
         let parsed = parse_agent_response(&fenced).unwrap();
         assert_eq!(parsed.annotations[0].text.as_deref(), Some("button"));
+    }
+
+    #[test]
+    fn rejects_missing_annotation_array_but_allows_empty_results() {
+        for raw in [r#"{}"#, r#"{"message":"error"}"#, r#"{"answer":"ok"}"#] {
+            assert!(parse_agent_response(raw).is_err(), "{raw}");
+        }
+        let empty = parse_agent_response(r#"{"annotations":[]}"#).unwrap();
+        assert!(empty.annotations.is_empty());
+        assert!(empty.answer.is_empty());
+    }
+
+    #[test]
+    fn explicit_zero_sizes_survive_roundtrip_without_regaining_defaults() {
+        let raw = r#"{"annotations":[{"kind":"rect","x":0.2,"y":0.3,"w":0,"h":-0.1},{"kind":"circle","x":0.1,"y":0.2}]}"#;
+        let response = parse_agent_response(raw).unwrap();
+        let saved = serde_json::to_string(&response).unwrap();
+        let loaded = parse_agent_response(&saved).unwrap();
+        assert_eq!(response, loaded);
+        assert_eq!(loaded.annotations[1].w, Some(0.08));
+        let svg = render_svg(&loaded, 1920, 1080, None);
+        assert!(svg.contains(r#"width="1.0" height="1.0""#));
     }
 
     #[test]
@@ -220,9 +257,17 @@ mod tests {
                 text: Some("x".into()),
             }],
         };
-        let svg = render_svg(&response, 4, 10);
+        let svg = render_svg(&response, 4, 10, None);
         assert!(svg.contains("<svg"));
         assert!(svg.contains(">x</text>"));
+    }
+
+    #[test]
+    fn svg_omits_invalid_xml_characters_but_keeps_unicode_and_line_breaks() {
+        let response = parse_agent_response(r#"{"answer":"A\u0000B\nC","annotations":[{"kind":"label","x":0,"y":0,"text":"🎯\u000b\uffff"}]}"#).unwrap();
+        let svg = render_svg(&response, 240, 160, None);
+        assert!(svg.contains("<title>AB\nC</title>"));
+        assert!(svg.contains(">🎯</text>"));
     }
 
     #[test]
@@ -248,7 +293,7 @@ mod tests {
                 },
             ],
         };
-        let svg = render_svg(&response, 1000, 800);
+        let svg = render_svg(&response, 1000, 800, None);
         assert!(svg.contains("<rect"));
         assert!(svg.contains("<ellipse"));
         assert!(svg.contains("A &amp; B &lt;x&gt;"));
