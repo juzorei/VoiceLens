@@ -28,6 +28,7 @@ record (cpal) ─> question.wav ─> transcribe ──┘
 | --- | --- |
 | `src/main.rs` | `clap` CLI definition, question composition, command output |
 | `src/capture.rs` | Monitor enumeration and PNG capture via `xcap` |
+| `src/files.rs` | Bounded file reads, PNG validation and atomic `ask` / `svg` output |
 | `src/audio.rs` | Input device listing, microphone recording via `cpal`, 16-bit PCM WAV encoding |
 | `src/transcribe.rs` | WAV header validation and OpenAI-compatible `/audio/transcriptions` requests |
 | `src/provider.rs` | `mock` and `openai` annotation providers, request building, response content extraction |
@@ -98,6 +99,21 @@ The binary is written to `target/release/voicelens` (`target\release\voicelens.e
 ./target/release/voicelens svg --annotations annotations.json --width 1920 --height 1080 --output overlay.svg
 ```
 
+### Review a saved plan offline (source build)
+
+Given a saved SpokenDesk plan and the PNG it was planned against, run:
+
+```bash
+spokendesk preview plan.json --annotations marks.json
+voicelens svg --annotations marks.json --image screen.png --output review.svg
+```
+
+Open `review.svg` in a browser. The numbered marks show positions, not actions being executed. Neither command needs a running desktop, a model or a network connection. You can also use any annotations file in the [format below](#annotation-format).
+
+**The SVG contains the entire PNG, including any metadata.** Treat it like the screenshot itself. Omit `--image` for a transparent overlay without the screenshot.
+
+### Ask a provider
+
 With an OpenAI-compatible endpoint:
 
 ```bash
@@ -135,7 +151,7 @@ Run `voicelens --help` or `voicelens <command> --help` for the built-in help.
 | `--seconds N` | required unless `--list-devices` | Recording duration in seconds; must be greater than zero |
 | `--output PATH` | required unless `--list-devices` | Destination WAV path; parent directories are created |
 
-`record` opens the default input device with its default input configuration and writes 16-bit PCM WAV. When `--list-devices` is set, `--seconds` and `--output` are not needed.
+`record` uses the default input device and writes 16-bit PCM WAV. A stream error, empty input or incomplete final frame fails the command without replacing the output file. With `--list-devices`, `--seconds` and `--output` are not needed.
 
 ### `ask`
 
@@ -143,7 +159,7 @@ Run `voicelens --help` or `voicelens <command> --help` for the built-in help.
 | --- | --- | --- |
 | `--question TEXT` | none | Question for the provider; required unless `--audio` is provided |
 | `--audio PATH` | none | WAV file to transcribe; the transcript becomes the question or is appended to `--question` |
-| `--image PATH` | none | Use an existing image file instead of capturing the screen |
+| `--image PATH` | none | Use a still PNG file instead of capturing the screen |
 | `--provider mock` or `openai` | `mock` | Annotation provider (case-insensitive) |
 | `--output PATH` | none | Write pretty-printed response JSON to a file; parent directories are created |
 | `--monitor N` | `0` | Monitor to capture when `--image` is omitted |
@@ -154,10 +170,13 @@ The validated JSON response is always printed to stdout; with `--output` it is a
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--annotations FILE` | required | Annotations JSON file to render |
-| `--width W` | `1920` | Overlay width in pixels (minimum 1) |
-| `--height H` | `1080` | Overlay height in pixels (minimum 1) |
+| `--annotations FILE` | required | UTF-8 annotations JSON, up to 2 MiB |
+| `--image PNG` | none | Embed the original PNG as the background and use its pixel dimensions |
+| `--width W` | `1920` | Transparent overlay width; must match the PNG if both options are given |
+| `--height H` | `1080` | Transparent overlay height; must match the PNG if both options are given |
 | `--output PATH` | required | Destination SVG path; parent directories are created |
+
+Both `svg` and `ask` check the entire input PNG before use. Supply a still PNG up to 64 MiB, with at most 32,768 pixels per side and 64 million pixels in total. Use a separate output path: both commands reject inputs as destinations, including hard links. They can replace an existing writable regular output file.
 
 ## Voice input
 
@@ -196,7 +215,7 @@ The `openai` provider reports HTTP errors with the status code and up to 500 cha
 ```
 
 - `answer` - text answer shown in the SVG `<title>` when non-empty.
-- `annotations` - list of annotations; may be empty.
+- `annotations` - required array of annotations; may be empty.
 - `kind` - one of `circle`, `rect`, `label`.
 - `x`, `y` - required normalized coordinates in `0..1` relative to the screenshot top-left.
 - `w`, `h` - optional normalized sizes in `0..1`; default `0.08` for `circle`/`rect` and `0` for `label`.
@@ -208,7 +227,7 @@ Response parsing accepts raw JSON, JSON inside a `` ```json `` code fence, or a 
 - `w` and `h` are clamped to `0..1` and limited so the shape stays inside the canvas (`w <= 1 - x`, `h <= 1 - y`); non-finite sizes fall back to the kind's default.
 - Malformed JSON, missing required fields, or unknown `kind` values are rejected.
 
-If the parsed answer is empty, `ask` substitutes `Screen WIDTHxHEIGHT` from the captured screen dimensions. When `--image` is used, image dimensions are not decoded, so the fallback would be `Screen 0x0`.
+If the parsed answer is empty, `ask` substitutes `Screen WIDTHxHEIGHT` using the dimensions of the captured screen or the supplied PNG.
 
 ### SVG rendering
 
@@ -238,7 +257,7 @@ Empty values are treated as unset.
 - No realtime audio or streaming: no wake word, push-to-talk, voice activity detection, streaming transcription, or live microphone streaming. `record` captures a fixed `--seconds` duration and `--audio` works on WAV files.
 - `--audio` only checks that the file is non-empty and begins with a `RIFF`/`WAVE` header; it does not fully parse or convert arbitrary WAV encodings. The transcription endpoint must accept the uploaded file.
 - Transcription always requires an OpenAI-compatible `/audio/transcriptions` endpoint and network access; `mock` only mocks the annotation provider step.
-- For the `openai` provider, `--image` bytes are sent as a PNG data URL without format validation or decoding; image dimensions are unknown in that path.
+- `ask --provider openai` sends the full screenshot to your configured endpoint. Use `svg` with local annotations if you only need to review a screenshot offline.
 - Recording depends on the OS default input device and supported sample formats (`f32`, `i16`, `u16`); other formats fail with an error. Screen capture and microphone access may require OS permissions or an active desktop session.
 - Each `ask` handles a single screenshot and a single question; there is no conversation history, retry logic, or request cache.
 - Release binaries are provided for Linux x86_64 and Windows x86_64 only. macOS is not built or tested. The Linux binary is built on GitHub Actions `ubuntu-latest` and may require a newer glibc than older distributions provide; build from source in that case.

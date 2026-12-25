@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `svg --image screen.png` embeds a screenshot at its native dimensions under the annotations. The output opens offline without the original PNG.
+
+### Fixed
+
+- Validate still PNG inputs and use their actual sizes in `ask --image` fallback answers.
+- Protect `ask` and `svg` inputs from accidental replacement and write results atomically.
+- Omit invalid XML characters from SVG text and avoid echoing malformed annotation content in errors.
+- Reject empty, incomplete and interrupted microphone recordings before writing the WAV file.
+- Keep `ask --output` stdout valid JSON and reject responses missing the `annotations` array.
+- Preserve explicit zero sizes when saving, reloading and rendering annotations.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added
